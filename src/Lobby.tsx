@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Session, btn, on } from './App'
 import { Player } from './player'
 import { startKeepAlive } from './background'
-import { isApp, cleanAddress, wsUrl } from './server'
+import { isApp, wsUrl, setServer, BandServer, LOCAL } from './server'
 
 export const clientId = sessionStorage.getItem('cid') || Math.random().toString(36).slice(2)
 sessionStorage.setItem('cid', clientId)
@@ -14,12 +14,26 @@ export default function Lobby() {
   const [msg, setMsg] = useState('')
   const [live, setLive] = useState<{ player: Player; keep: { stop(): void }; host: boolean } | null>(null)
 
-  const [address, setAddress] = useState(localStorage.getItem('serverHost') ?? '')
-  const [draft, setDraft] = useState(address)
+  const [address, setAddress] = useState('')
+  const local = address === LOCAL
+
+  useEffect(() => { // APK: cari room Host secara otomatis
+    if (!isApp || live || local) return
+    let stop = false, timer = 0
+    const search = async () => {
+      const ip = (await BandServer.discover().catch(() => null))?.ip
+      if (stop) return
+      if (ip) setAddress(`${ip}:3000`)
+      timer = window.setTimeout(search, 2000)
+    }
+    search()
+    return () => { stop = true; clearTimeout(timer) }
+  }, [live, local])
 
   useEffect(() => {
     if (live || (isApp && !address)) return
     setInfo(null)
+    setServer(address)
     let ws: WebSocket, retry = 0, closed = false
     const connect = () => {
       ws = new WebSocket(wsUrl())
@@ -36,23 +50,20 @@ export default function Lobby() {
 
   const mine = info?.hostId === clientId
   const taken = !!info?.host && !mine
-  const isHost = !taken && (wantHost || mine)
+  const isHost = isApp ? local : !taken && (wantHost || mine)
   return (
     <main className="mx-auto max-w-sm space-y-5 p-6">
       <h1 className="text-4xl font-black">Band Sync</h1>
-      {isApp && <div className="flex gap-2">
-        <input className={btn + ' w-full min-w-0'} placeholder="IP server, mis. 192.168.43.1" value={draft} onChange={(e) => setDraft(e.target.value)} />
-        <button className={btn} onClick={() => { const a = cleanAddress(draft); localStorage.setItem('serverHost', a); setAddress(a) }}>Hubungkan</button>
-      </div>}
+      {isApp && !info && <button className={btn + ' w-full'} onClick={() => BandServer.start().then(() => setAddress(LOCAL)).catch((e) => setMsg(e.message))}>Buat room di HP ini</button>}
       <section className="rounded-lg border-2 border-slate-700 p-4">
-        {!info ? 'Mencari server…' : !info.host ? `Belum ada room aktif (${info.count}/${info.max} menunggu)` : <>
+        {!info ? 'Mencari room…' : !info.host ? `Belum ada room aktif (${info.count}/${info.max} menunggu)` : <>
           <p className="text-xl font-bold">Room {info.host}</p>
           <p>{info.count}/{info.max} Terhubung</p>
           <p className="text-slate-300">{info.song ? `${info.playing ? 'Memutar' : 'Siap'}: ${info.song}` : 'Belum ada lagu'}</p>
         </>}
       </section>
       <input className={btn + ' w-full'} placeholder="Nama / instrumen" value={name} onChange={(e) => setName(e.target.value)} />
-      {info && !taken && <label className="flex gap-3"><input type="checkbox" checked={isHost} onChange={(e) => setWantHost(e.target.checked)} />Saya Host</label>}
+      {!isApp && info && !taken && <label className="flex gap-3"><input type="checkbox" checked={isHost} onChange={(e) => setWantHost(e.target.checked)} />Saya Host</label>}
       <button className={`${btn} w-full ${on}`} disabled={!name.trim() || !info || info.count >= info.max} onClick={() => {
         const player = new Player(); player.ctx.resume(); setMsg('')
         setLive({ player, keep: startKeepAlive(), host: isHost })

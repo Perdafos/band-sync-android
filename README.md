@@ -39,4 +39,4 @@ jalankan ulang server, lalu buka versi https. Tanpa HTTPS, set layar HP agar tid
 
 ## APK Android (lewat GitHub Actions)
 Push proyek ini ke GitHub, buka tab Actions, lalu unduh artifact `band-sync-apk`.
-APK hanya klien: server tetap dijalankan dengan `npm start` (tanpa folder certs berisi sertifikat, karena APK memakai HTTP).
+Server sudah ada di dalam APK (folder native/). HP Host: sambungkan/nyalakan hotspot, lalu "Buat room di HP ini". Anggota menemukan room secara otomatis.
