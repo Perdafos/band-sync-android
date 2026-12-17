@@ -1,0 +1,1 @@
+{ "name": "Band Sync", "short_name": "BandSync", "start_url": "/", "display": "standalone", "background_color": "#050a14", "theme_color": "#050a14", "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }] }

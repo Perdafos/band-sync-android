@@ -1,0 +1,191 @@
+import { useEffect, useRef, useState } from 'react'
+import { Player, Route } from './player'
+import { startClockSync, Sync } from './clockSync'
+import { toTrimmedWav } from './audioConverter'
+import { setMediaSession } from './background'
+import { clientId } from './Lobby'
+import AutoSync from './AutoSync'
+import { api, wsUrl } from './server'
+
+export const btn = 'rounded-md border-2 border-slate-600 px-4 py-3 font-bold active:bg-slate-700 disabled:opacity-30'
+export const on = 'bg-amber-400 !border-amber-400 text-black'
+const clock = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`
+
+export function Session({ player, name, host, onFull }: { player: Player; name: string; host: boolean; onFull: () => void }) {
+  const ws = useRef<WebSocket | null>(null)
+  const [room, setRoom] = useState<any>(null)
+  const [sync, setSync] = useState<Sync | null>(null)
+  const offset = useRef(0)
+  const [conn, setConn] = useState(0)
+  const [kick, setKick] = useState(0)
+  const [ready, setReady] = useState<string | null>(null)
+  const [hw, setHw] = useState(() => Number(localStorage.getItem('userHardwareOffsetMs')) || 0)
+  const [route, setRoute] = useState<Route>('stereo')
+  const [test, setTest] = useState(false)
+  const [note, setNote] = useState('')
+  const [drag, setDrag] = useState<number | null>(null)
+  const [, frame] = useState(0)
+  const [muted, setMuted] = useState(false)
+  const cal = useRef<(m: any) => void>(() => {})
+  const scheduled = useRef(0)
+
+  const send = (m: object) => { if (ws.current?.readyState === 1) ws.current.send(JSON.stringify(m)) }
+  const s = room?.state
+  const track = s?.track
+
+  useEffect(() => {
+    let closed = false, retry = 0
+    let cs: ReturnType<typeof startClockSync> | null = null
+    const connect = () => {
+      const sock = new WebSocket(wsUrl())
+      ws.current = sock
+      sock.onopen = () => {
+        send({ type: 'HELLO', id: clientId, name, host })
+        cs = startClockSync(send, (v) => { offset.current = v.offset; setSync(v); if (Math.abs(v.offset - scheduled.current) > 30) setKick((k) => k + 1) })
+        setConn((c) => c + 1)
+      }
+      sock.onmessage = (e) => {
+        const m = JSON.parse(e.data)
+        if (m.type === 'PONG') cs?.pong(m)
+        if (m.type === 'FULL') onFull()
+        if (m.type.startsWith('CAL')) cal.current(m)
+        if (m.type === 'STATE') setRoom(m)
+      }
+      sock.onclose = () => {
+        cs?.stop() // state, offset, dan audio tetap dipertahankan
+        if (!closed) retry = window.setTimeout(connect, 300)
+      }
+    }
+    connect()
+    return () => { closed = true; clearTimeout(retry); cs?.stop(); ws.current?.close() }
+  }, [])
+
+  // Layar tetap menyala; pulihkan audio setelah kembali ke aplikasi
+  useEffect(() => {
+    let lock: WakeLockSentinel | undefined
+    const wake = async () => {
+      if (document.visibilityState !== 'visible') return
+      try { lock = await navigator.wakeLock?.request('screen') } catch { /* ditolak */ }
+      await player.ctx.resume()
+    }
+    player.ctx.onstatechange = () => { if (player.ctx.state === 'running') setKick((k) => k + 1) }
+    wake()
+    document.addEventListener('visibilitychange', wake)
+    let id = requestAnimationFrame(function loop(t) { frame(t); id = requestAnimationFrame(loop) })
+    return () => { document.removeEventListener('visibilitychange', wake); cancelAnimationFrame(id); lock?.release() }
+  }, [])
+
+  useEffect(() => {
+    if (!track) return
+    let stale = false
+    setReady(null); setNote('Memuat lagu…')
+    player.load(api(`/tracks/${track.id}`))
+      .then(() => { if (!stale) { setReady(track.id); setNote('') } })
+      .catch((e) => !stale && setNote(`${e.message}. Muat ulang halaman.`))
+    return () => { stale = true }
+  }, [track?.id])
+
+  useEffect(() => { send({ type: 'STATUS', ready, rtt: sync?.rtt ?? null }) }, [ready, sync, conn])
+
+  // Jadwal pemutaran. Sengaja tidak bergantung pada pembaruan offset tiap 10 detik.
+  useEffect(() => {
+    if (s?.playing && sync && ready === s.track.id)
+      scheduled.current = offset.current, player.play(s.targetServerTime - offset.current + hw, s.position)
+    else player.stop()
+  }, [s?.playing, s?.targetServerTime, ready, !!sync, hw, kick])
+
+  useEffect(() => { player.setRoute(route) }, [route])
+  useEffect(() => {
+    player.mute(muted)
+    setMediaSession(track?.name ?? 'Band Sync', !!s?.playing && !muted,
+      () => { setMuted(false); player.ctx.resume(); if (room?.you.host) send({ type: 'PLAY' }) },
+      () => { if (room?.you.host) send({ type: 'PAUSE' }); else setMuted(true) })
+  }, [track?.name, s?.playing, muted, room?.you.host])
+  useEffect(() => { localStorage.setItem('userHardwareOffsetMs', String(hw)) }, [hw])
+
+  // Metronom sync test: semua HP memakai grid detik jam server
+  useEffect(() => {
+    if (!test || !sync) return
+    let last = 0
+    const id = setInterval(() => {
+      const next = Math.ceil((performance.now() + offset.current) / 1000) * 1000
+      if (next !== last && next - offset.current - performance.now() < 300) {
+        last = next; player.beep(next - offset.current + hw)
+      }
+    }, 50)
+    return () => clearInterval(id)
+  }, [test, !!sync, hw])
+
+  async function upload(file?: File) {
+    if (!file) return
+    try {
+      setNote('Mengonversi ke WAV…')
+      const { blob, duration } = await toTrimmedWav(file, player.ctx)
+      setNote('Mengunggah…')
+      const res = await fetch(api(`/upload?name=${encodeURIComponent(file.name)}&duration=${duration}`), { method: 'POST', body: blob })
+      if (!res.ok) throw new Error('Unggah gagal')
+    } catch (e) { setNote((e as Error).message) }
+  }
+
+  const elapsed = s?.playing ? Math.max(0, performance.now() + offset.current - s.targetServerTime) / 1000 : 0
+  const pos = s && track ? Math.min(track.duration, s.position + elapsed) : 0
+  const beat = s?.playing && elapsed > 0 ? Math.floor((pos * s.bpm) / 60) % 4 : -1
+  const allReady = !!track && room.peers.every((p: any) => p.ready === track.id)
+  const seek = () => { if (drag !== null) send({ type: 'SEEK', position: drag }); setDrag(null) }
+
+  return (
+    <main className="mx-auto max-w-md space-y-6 p-4">
+      <p className="text-slate-300">{sync ? `Tersinkron, RTT ${sync.rtt.toFixed(1)} ms` : 'Menyinkronkan jam…'}</p>
+      {host && room && !room.you.host && <p className="text-amber-300">Sudah ada Host. Kamu masuk sebagai anggota.</p>}
+      <section className="space-y-3">
+        <p className="truncate text-lg font-bold">{track?.name ?? 'Belum ada lagu'}</p>
+        <p className="text-7xl font-black tabular-nums">{clock(drag ?? pos)}</p>
+        <div className="grid grid-cols-4 gap-2">
+          {[0, 1, 2, 3].map((i) => <div key={i} className={`h-6 rounded ${i === beat ? (i ? 'bg-cyan-300' : 'bg-amber-400') : 'bg-slate-800'}`} />)}
+        </div>
+        <input type="range" className="w-full accent-amber-400" min={0} max={track?.duration ?? 1} step={0.1} value={drag ?? pos}
+          disabled={!room?.you.host || !track} onChange={(e) => setDrag(Number(e.target.value))} onPointerUp={seek} onKeyUp={seek} />
+        {note && <p className="text-amber-300">{note}</p>}
+      </section>
+
+      {room?.you.host && (
+        <section className="space-y-3">
+          <input type="file" accept=".mp3,.wav,audio/*" onChange={(e) => upload(e.target.files?.[0])} />
+          <div className="grid grid-cols-3 gap-2">
+            <button className={btn + ' ' + on} disabled={!s.playing && !allReady} onClick={() => send({ type: s.playing ? 'PAUSE' : 'PLAY' })}>{s.playing ? 'Pause' : 'Play'}</button>
+            <button className={btn} onClick={() => send({ type: 'STOP' })}>Stop</button>
+            <label className="text-sm">BPM<input type="number" className="w-full rounded border border-slate-600 p-1" defaultValue={s.bpm} onBlur={(e) => send({ type: 'BPM', bpm: e.target.value })} /></label>
+          </div>
+        </section>
+      )}
+
+      <section className="space-y-3">
+        <div className="grid grid-cols-3 gap-2">
+          {([['stereo', 'L+R'], ['left', 'L (Click)'], ['right', 'R (Backing)']] as const).map(([v, l]) =>
+            <button key={v} className={`${btn} ${route === v ? on : ''}`} onClick={() => setRoute(v)}>{l}</button>)}
+        </div>
+        <p>Kalibrasi: <b>{hw} ms</b> (positif = bunyi lebih lambat)</p>
+        <input type="range" className="w-full accent-amber-400" min={-150} max={150} value={hw} onChange={(e) => setHw(Number(e.target.value))} />
+        <div className="grid grid-cols-4 gap-2">
+          {[-5, -1, 1, 5].map((d) => <button key={d} className={btn} onClick={() => setHw((v) => Math.min(150, Math.max(-150, v + d)))}>{d > 0 ? `+${d}` : d}</button>)}
+        </div>
+        <AutoSync player={player} host={!!room?.you.host} hw={hw} setHw={setHw} send={send} offset={offset} handler={cal} />
+        {muted && <button className={`${btn} w-full ${on}`} onClick={() => setMuted(false)}>Aktifkan suara lagi</button>}
+        <button className={`${btn} w-full ${test ? on : ''}`} onClick={() => setTest(!test)}>{test ? 'Matikan' : 'Nyalakan'} sync test</button>
+      </section>
+
+      <ul className="grid grid-cols-2 gap-2">
+        {Array.from({ length: 6 }, (_, i) => {
+          const p = [...(room?.peers ?? [])].sort((x: any, y: any) => Number(y.host) - Number(x.host))[i]
+          const ok = !!p && !!track && p.ready === track.id
+          return (
+            <li key={i} className={`rounded-md border-2 p-2 ${!p ? 'border-dashed border-slate-800 text-slate-500' : ok ? 'border-cyan-300' : 'border-amber-400'}`}>
+              <p className="truncate font-bold">{p ? p.name + (p.host ? ' (Host)' : '') : `Slot ${i + 1} kosong`}</p>
+              {p && <p className="text-sm">{!track ? 'Menunggu lagu' : ok ? 'Ready' : 'Loading'}, RTT {p.rtt?.toFixed(0) ?? '?'} ms</p>}
+            </li>
+          )
+        })}
+      </ul>
+    </main>
+  )
+}

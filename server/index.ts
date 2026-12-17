@@ -1,0 +1,130 @@
+import { serve } from '@hono/node-server'
+import { serveStatic } from '@hono/node-server/serve-static'
+import { Hono } from 'hono'
+import { cors } from 'hono/cors'
+import { WebSocketServer, WebSocket } from 'ws'
+import { createServer } from 'node:https'
+import { existsSync, readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { networkInterfaces } from 'node:os'
+
+const PORT = 3000
+const now = () => performance.now() // jam master (monotonic)
+type Peer = { id: string; name: string; host: boolean; ready: string | null; rtt: number | null }
+const peers = new Map<WebSocket, Peer>()
+const tracks = new Map<string, ArrayBuffer>()
+const state = {
+  track: null as null | { id: string; name: string; duration: number },
+  playing: false, targetServerTime: 0, position: 0, bpm: 120,
+}
+
+const position = () => state.playing
+  ? state.position + Math.max(0, now() - state.targetServerTime) / 1000
+  : state.position
+
+const MAX = 6
+let wss: WebSocketServer
+let host: { id: string; name: string; until: number } | null = null
+let calBusyUntil = 0
+const lobby = () => JSON.stringify({ type: 'LOBBY', host: host?.name ?? null, hostId: host?.id, count: peers.size, max: MAX, song: state.track?.name ?? null, playing: state.playing })
+function broadcast() {
+  const list = [...peers.values()]
+  for (const ws of wss.clients) {
+    if (ws.readyState !== WebSocket.OPEN) continue
+    const me = peers.get(ws)
+    ws.send(me ? JSON.stringify({ type: 'STATE', state, peers: list, you: me }) : lobby())
+  }
+}
+const halt = (at: number) => { state.playing = false; state.position = at }
+
+const app = new Hono()
+app.use('*', cors({ origin: 'http://localhost' })) // origin APK
+app.post('/upload', async (c) => {
+  const data = await c.req.arrayBuffer()
+  const id = randomUUID()
+  tracks.clear()
+  tracks.set(id, data)
+  state.track = { id, name: c.req.query('name') ?? 'lagu', duration: Number(c.req.query('duration')) }
+  halt(0); broadcast()
+  return c.json({ id })
+})
+app.get('/tracks/:id', (c) => {
+  const data = tracks.get(c.req.param('id'))
+  return data ? c.body(data, 200, { 'Content-Type': 'audio/wav' }) : c.notFound()
+})
+app.use('/*', serveStatic({ root: './dist' }))
+
+const tls = existsSync('certs/key.pem') && existsSync('certs/cert.pem')
+const server = serve({
+  fetch: app.fetch, port: PORT, hostname: '0.0.0.0',
+  ...(tls ? { createServer, serverOptions: { key: readFileSync('certs/key.pem'), cert: readFileSync('certs/cert.pem') } } : {}),
+})
+
+wss = new WebSocketServer({ server: server as any, path: '/ws' })
+const alive = new WeakSet<WebSocket>()
+wss.on('connection', (ws) => {
+  alive.add(ws)
+  ws.on('pong', () => alive.add(ws))
+  ws.on('error', () => ws.terminate())
+  ws.send(lobby())
+  ws.on('message', (raw) => {
+    const t1 = now()
+    let m: any
+    try { m = JSON.parse(String(raw)) } catch { return }
+    if (m.type === 'PING') return ws.send(JSON.stringify({ type: 'PONG', t0: m.t0, t1, t2: now() }))
+    if (m.type === 'HELLO') {
+      const id = String(m.id), name = String(m.name).slice(0, 24)
+      for (const [old, p] of peers) if (p.id === id) { peers.delete(old); old.terminate() }
+      const isHost = !!m.host && (!host || host.id === id)
+      if (!isHost && [...peers.values()].filter((p) => !p.host).length >= MAX - 1)
+        return ws.send(JSON.stringify({ type: 'FULL' }))
+      if (isHost) host = { id, name, until: Infinity }
+      peers.set(ws, { id, name, host: isHost, ready: null, rtt: null })
+      return broadcast()
+    }
+    const me = peers.get(ws)
+    if (!me) return
+    if (m.type === 'STATUS') { me.ready = m.ready; me.rtt = m.rtt; return broadcast() }
+    if (m.type === 'CAL_REQ') {
+      const h = [...peers].find(([, p]) => p.host)?.[0]
+      if (!h || h === ws || state.playing || now() < calBusyUntil) return ws.send(JSON.stringify({ type: 'CAL_FAIL' }))
+      calBusyUntil = now() + 4000
+      const msg = JSON.stringify({ type: 'CAL', targetServerTime: now() + 1500 })
+      h.send(msg)
+      return ws.send(msg)
+    }
+    if (!me.host || !state.track) return
+    const { duration, id } = state.track
+    const startSoon = () => { state.targetServerTime = now() + 1500; state.playing = true }
+    if (m.type === 'PLAY' && now() >= calBusyUntil && [...peers.values()].every((p) => p.ready === id)) startSoon()
+    if (m.type === 'PAUSE') halt(position())
+    if (m.type === 'STOP') halt(0)
+    if (m.type === 'SEEK') {
+      state.position = Math.min(duration, Math.max(0, Number(m.position) || 0))
+      if (state.playing) startSoon()
+    }
+    if (m.type === 'BPM') state.bpm = Math.min(300, Math.max(30, Number(m.bpm) || 120))
+    broadcast()
+  })
+  ws.on('close', () => {
+    const p = peers.get(ws)
+    peers.delete(ws)
+    if (p?.host && host) host.until = now() + 30_000 // slot Host ditahan 30 detik
+    broadcast()
+  })
+})
+
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!alive.has(ws)) ws.terminate()
+    else { alive.delete(ws); ws.ping() }
+  }
+}, 10_000)
+
+setInterval(() => {
+  if (host && now() > host.until) { host = null; broadcast() }
+  if (state.playing && state.track && position() >= state.track.duration) { halt(0); broadcast() }
+}, 500)
+
+for (const n of Object.values(networkInterfaces()).flat())
+  if (n?.family === 'IPv4' && !n.internal) console.log(`${tls ? 'https' : 'http'}://${n.address}:${PORT}`)

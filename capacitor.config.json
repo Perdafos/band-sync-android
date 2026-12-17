@@ -1,0 +1,7 @@
+{
+  "appId": "id.bandsync.app",
+  "appName": "Band Sync",
+  "webDir": "dist",
+  "server": { "androidScheme": "http", "cleartext": true },
+  "plugins": { "MediaSession": { "foregroundService": "always" } }
+}
