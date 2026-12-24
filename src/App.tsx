@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Player, Route } from './player'
 import { startClockSync, Sync } from './clockSync'
-import { toTrimmedWavs } from './audioConverter'
+import { prepareSong, Stem } from './audioConverter'
+import { Saved, saveSong, listSongs, deleteSong } from './library'
 import { setMediaSession } from './background'
 import { clientId } from './Lobby'
 import AutoSync from './AutoSync'
@@ -24,6 +25,11 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
   const [test, setTest] = useState(false)
   const [note, setNote] = useState('')
   const [drag, setDrag] = useState<number | null>(null)
+  const [autoSplit, setAutoSplit] = useState(true)
+  const [draft, setDraft] = useState<{ name: string; bpm: number | null; stems: Stem[] } | null>(null)
+  const [library, setLibrary] = useState<Saved[]>([])
+  const refresh = () => listSongs().then((v) => setLibrary(v.sort((a, b) => b.savedAt - a.savedAt))).catch(() => {})
+  useEffect(() => { refresh() }, [])
   const [, frame] = useState(0)
   const [muted, setMuted] = useState(false)
   const cal = useRef<(m: any) => void>(() => {})
@@ -125,22 +131,33 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
     return () => clearInterval(id)
   }, [test, !!sync, hw])
 
-  async function upload(list: FileList | null) {
-    const files = [...(list ?? [])].sort((a, b) => a.name.localeCompare(b.name))
-    if (!files.length) return
-    const set = Math.random().toString(36).slice(2)
-    const names = files.map((f) => f.name.replace(/\.[^.]+$/, ''))
-    try {
-      await toTrimmedWavs(files, player.ctx, setNote, async (i, blob, duration) => {
-        setNote(`Mengunggah ${names[i]}…`)
-        const q = Object.entries({ set, i, count: files.length, name: names.join(' + '), stem: names[i], duration })
-          .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
-        const res = await fetch(api(`/upload?${q}`), { method: 'POST', body: blob })
-        if (!res.ok) throw new Error('Unggah gagal')
-      })
-      setNote('')
-    } catch (e) { setNote((e as Error).message) }
+  const run = async (job: () => Promise<void>, done = '') => {
+    try { await job(); setNote(done) } catch (e) { setNote((e as Error).message) }
   }
+  async function publish(name: string, bpm: number | null, list: Stem[]) {
+    const set = Math.random().toString(36).slice(2)
+    for (const [i, st] of list.entries()) {
+      setNote(`Mengunggah ${st.name}…`)
+      const q = Object.entries({ set, i, count: list.length, name, stem: st.name, duration: st.duration })
+        .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
+      const res = await fetch(api(`/upload?${q}`), { method: 'POST', body: st.blob })
+      if (!res.ok) throw new Error('Unggah gagal')
+    }
+    if (bpm) send({ type: 'BPM', bpm })
+  }
+  function process(list: FileList | null) {
+    const files = [...(list ?? [])].sort((a, b) => a.name.localeCompare(b.name))
+    if (files.length) run(async () => {
+      const song = await prepareSong(files, player.ctx, setNote, autoSplit)
+      setDraft(song)
+      await publish(song.name, song.bpm, song.stems)
+    })
+  }
+  const save = () => run(async () => {
+    if (!draft) return
+    await saveSong({ id: Math.random().toString(36).slice(2), name: draft.name, bpm: s?.bpm ?? draft.bpm ?? 0, stems: draft.stems, savedAt: Date.now() })
+    setDraft(null); await refresh()
+  }, 'Tersimpan ke pustaka ✓')
 
   const elapsed = s?.playing ? Math.max(0, performance.now() + offset.current - s.targetServerTime) / 1000 : 0
   const pos = s && track ? Math.min(track.duration, s.position + elapsed) : 0
@@ -165,12 +182,30 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
 
       {room?.you.host && (
         <section className="space-y-3">
-          <label className="block text-sm">Pilih 1 file, atau beberapa file stem sekaligus (nama file = nama stem)<input type="file" multiple accept=".mp3,.wav,audio/*" onChange={(e) => upload(e.target.files)} /></label>
+          <label className="block text-sm">Pilih 1 file lagu, atau beberapa file stem (nama file = nama stem)
+            <input type="file" multiple accept=".mp3,.wav,audio/*" onChange={(e) => { process(e.target.files); e.target.value = '' }} /></label>
+          <label className="flex gap-2 text-sm"><input type="checkbox" checked={autoSplit} onChange={(e) => setAutoSplit(e.target.checked)} />Pisahkan otomatis jika 1 file (Drum / Bass / Melodi)</label>
           <div className="grid grid-cols-3 gap-2">
             <button className={btn + ' ' + on} disabled={!s.playing && !allReady} onClick={() => send({ type: s.playing ? 'PAUSE' : 'PLAY' })}>{s.playing ? 'Pause' : 'Play'}</button>
             <button className={btn} onClick={() => send({ type: 'STOP' })}>Stop</button>
-            <label className="text-sm">BPM<input type="number" className="w-full rounded border border-slate-600 p-1" defaultValue={s.bpm} onBlur={(e) => send({ type: 'BPM', bpm: e.target.value })} /></label>
+            <label className="text-sm">BPM<input key={s.bpm} type="number" className="w-full rounded border border-slate-600 p-1" defaultValue={s.bpm} onBlur={(e) => send({ type: 'BPM', bpm: e.target.value })} /></label>
           </div>
+          <div className="grid grid-cols-3 gap-2">
+            <button className={btn} onClick={() => send({ type: 'BPM', bpm: s.bpm / 2 })}>½×</button>
+            <button className={btn} onClick={() => send({ type: 'BPM', bpm: s.bpm * 2 })}>2×</button>
+            <button className={btn + ' ' + on} disabled={!draft} onClick={save}>Simpan</button>
+          </div>
+          {library.length > 0 && (
+            <div className="space-y-2">
+              <p className="font-bold">Pustaka lagu</p>
+              {library.map((v) => (
+                <div key={v.id} className="grid grid-cols-[1fr_auto] gap-2">
+                  <button className={btn + ' text-left'} onClick={() => run(() => publish(v.name, v.bpm, v.stems))}>{v.name} · {v.bpm || '?'} BPM · {v.stems.length} stem</button>
+                  <button className={btn} aria-label="Hapus" onClick={() => deleteSong(v.id).then(refresh)}>✕</button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
