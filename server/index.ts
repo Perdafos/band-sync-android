@@ -14,7 +14,7 @@ type Peer = { id: string; name: string; host: boolean; ready: string | null; rtt
 const peers = new Map<WebSocket, Peer>()
 const tracks = new Map<string, ArrayBuffer>()
 const state = {
-  track: null as null | { id: string; name: string; duration: number },
+  track: null as null | { id: string; name: string; duration: number; stems: string[] },
   playing: false, targetServerTime: 0, position: 0, bpm: 120,
 }
 
@@ -39,17 +39,23 @@ const halt = (at: number) => { state.playing = false; state.position = at }
 
 const app = new Hono()
 app.use('*', cors({ origin: 'http://localhost' })) // origin APK
+let pending = { id: '', count: 0, names: [] as string[], got: 0, duration: 0, name: '' }
 app.post('/upload', async (c) => {
+  const q = c.req.query()
   const data = await c.req.arrayBuffer()
-  const id = randomUUID()
-  tracks.clear()
-  tracks.set(id, data)
-  state.track = { id, name: c.req.query('name') ?? 'lagu', duration: Number(c.req.query('duration')) }
-  halt(0); broadcast()
-  return c.json({ id })
+  if (pending.id !== q.set) pending = { id: q.set, count: Number(q.count), names: [], got: 0, duration: 0, name: q.name ?? '' }
+  tracks.set(`${q.set}/${q.i}`, data)
+  pending.names[Number(q.i)] = q.stem ?? ''
+  pending.duration = Math.max(pending.duration, Number(q.duration))
+  if (++pending.got === pending.count) { // semua stem sudah masuk: umumkan
+    for (const k of [...tracks.keys()]) if (!k.startsWith(`${q.set}/`)) tracks.delete(k)
+    state.track = { id: q.set, name: pending.name, duration: pending.duration, stems: pending.names }
+    halt(0); broadcast()
+  }
+  return c.json({ ok: true })
 })
-app.get('/tracks/:id', (c) => {
-  const data = tracks.get(c.req.param('id'))
+app.get('/tracks/:set/:i', (c) => {
+  const data = tracks.get(`${c.req.param('set')}/${c.req.param('i')}`)
   return data ? c.body(data, 200, { 'Content-Type': 'audio/wav' }) : c.notFound()
 })
 app.use('/*', serveStatic({ root: './dist' }))

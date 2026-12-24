@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Player, Route } from './player'
 import { startClockSync, Sync } from './clockSync'
-import { toTrimmedWav } from './audioConverter'
+import { toTrimmedWavs } from './audioConverter'
 import { setMediaSession } from './background'
 import { clientId } from './Lobby'
 import AutoSync from './AutoSync'
@@ -32,6 +32,14 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
   const send = (m: object) => { if (ws.current?.readyState === 1) ws.current.send(JSON.stringify(m)) }
   const s = room?.state
   const track = s?.track
+  const [sel, setSel] = useState<Record<string, boolean>>(() => {
+    try { return JSON.parse(localStorage.getItem('stemSel') ?? '{}') } catch { return {} }
+  })
+  const stems: string[] = track?.stems ?? []
+  const wanted = stems.map((_, i) => i).filter((i) => sel[stems[i]] !== false)
+  const wantedKey = wanted.join()
+  const loadedSet = useRef('')
+  const pick = (next: Record<string, boolean>) => { setSel(next); localStorage.setItem('stemSel', JSON.stringify(next)) }
 
   useEffect(() => {
     let closed = false, retry = 0
@@ -78,12 +86,13 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
   useEffect(() => {
     if (!track) return
     let stale = false
-    setReady(null); setNote('Memuat lagu…')
-    player.load(api(`/tracks/${track.id}`))
+    if (loadedSet.current !== track.id) { player.clear(); loadedSet.current = track.id }
+    setReady(null); setNote('Memuat…')
+    player.sync((i) => api(`/tracks/${track.id}/${i}`), wanted)
       .then(() => { if (!stale) { setReady(track.id); setNote('') } })
       .catch((e) => !stale && setNote(`${e.message}. Muat ulang halaman.`))
     return () => { stale = true }
-  }, [track?.id])
+  }, [track?.id, wantedKey])
 
   useEffect(() => { send({ type: 'STATUS', ready, rtt: sync?.rtt ?? null }) }, [ready, sync, conn])
 
@@ -116,14 +125,20 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
     return () => clearInterval(id)
   }, [test, !!sync, hw])
 
-  async function upload(file?: File) {
-    if (!file) return
+  async function upload(list: FileList | null) {
+    const files = [...(list ?? [])].sort((a, b) => a.name.localeCompare(b.name))
+    if (!files.length) return
+    const set = Math.random().toString(36).slice(2)
+    const names = files.map((f) => f.name.replace(/\.[^.]+$/, ''))
     try {
-      setNote('Mengonversi ke WAV…')
-      const { blob, duration } = await toTrimmedWav(file, player.ctx)
-      setNote('Mengunggah…')
-      const res = await fetch(api(`/upload?name=${encodeURIComponent(file.name)}&duration=${duration}`), { method: 'POST', body: blob })
-      if (!res.ok) throw new Error('Unggah gagal')
+      await toTrimmedWavs(files, player.ctx, setNote, async (i, blob, duration) => {
+        setNote(`Mengunggah ${names[i]}…`)
+        const q = Object.entries({ set, i, count: files.length, name: names.join(' + '), stem: names[i], duration })
+          .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
+        const res = await fetch(api(`/upload?${q}`), { method: 'POST', body: blob })
+        if (!res.ok) throw new Error('Unggah gagal')
+      })
+      setNote('')
     } catch (e) { setNote((e as Error).message) }
   }
 
@@ -150,12 +165,27 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
 
       {room?.you.host && (
         <section className="space-y-3">
-          <input type="file" accept=".mp3,.wav,audio/*" onChange={(e) => upload(e.target.files?.[0])} />
+          <label className="block text-sm">Pilih 1 file, atau beberapa file stem sekaligus (nama file = nama stem)<input type="file" multiple accept=".mp3,.wav,audio/*" onChange={(e) => upload(e.target.files)} /></label>
           <div className="grid grid-cols-3 gap-2">
             <button className={btn + ' ' + on} disabled={!s.playing && !allReady} onClick={() => send({ type: s.playing ? 'PAUSE' : 'PLAY' })}>{s.playing ? 'Pause' : 'Play'}</button>
             <button className={btn} onClick={() => send({ type: 'STOP' })}>Stop</button>
             <label className="text-sm">BPM<input type="number" className="w-full rounded border border-slate-600 p-1" defaultValue={s.bpm} onBlur={(e) => send({ type: 'BPM', bpm: e.target.value })} /></label>
           </div>
+        </section>
+      )}
+
+      {stems.length > 1 && (
+        <section className="space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="font-bold">Suara yang kudengar</p>
+            <button className="underline" onClick={() => pick({ ...sel, ...Object.fromEntries(stems.map((n) => [n, true])) })}>Semua</button>
+          </div>
+          {stems.map((n) => (
+            <div key={n} className="grid grid-cols-[1fr_auto] gap-2">
+              <button className={`${btn} ${sel[n] !== false ? on : ''}`} onClick={() => pick({ ...sel, [n]: sel[n] === false })}>{n}</button>
+              <button className={btn} onClick={() => pick({ ...sel, ...Object.fromEntries(stems.map((x) => [x, x === n])) })}>Solo</button>
+            </div>
+          ))}
         </section>
       )}
 

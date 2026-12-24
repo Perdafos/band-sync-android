@@ -14,8 +14,11 @@ public class BandServer {
     static final int PORT = 3000, DISCOVERY = 3001, MAX = 6;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Set<Conn> conns = ConcurrentHashMap.newKeySet();
-    private byte[] track;
-    private String trackId, trackName;
+    private final Map<String, File> files = new HashMap<>();
+    private String trackId, trackName, pendingId, pendingName;
+    private String[] stems, pendingStems;
+    private int pendingCount, pendingGot;
+    private double pendingDuration;
     private double duration, position, target, calBusy, bpm = 120;
     private boolean playing;
 
@@ -159,38 +162,75 @@ public class BandServer {
     private void http(Socket s, String method, String url, Map<String, String> headers, DataInputStream in, OutputStream out) throws Exception {
         String[] u = url.split("\\?", 2);
         if (method.equals("OPTIONS")) reply(out, "204 No Content", new byte[0]);
-        else if (method.equals("POST") && u[0].equals("/upload") && s.getInetAddress().isLoopbackAddress()) {
-            int length = Integer.parseInt(headers.get("content-length"));
-            if (length > 200_000_000) { reply(out, "413 Too Large", new byte[0]); return; }
-            byte[] data = new byte[length];
-            in.readFully(data);
+        else if (method.equals("POST") && u[0].equals("/upload") && u.length == 2 && s.getInetAddress().isLoopbackAddress()) {
             Map<String, String> q = new HashMap<>();
             for (String pair : u[1].split("&")) {
                 String[] kv = pair.split("=", 2);
                 q.put(kv[0], URLDecoder.decode(kv[1], "UTF-8"));
             }
-            synchronized (this) {
-                track = data;
-                trackId = UUID.randomUUID().toString();
-                trackName = q.get("name");
-                duration = Double.parseDouble(q.get("duration"));
-                playing = false;
-                position = 0;
-                broadcast();
+            File f = File.createTempFile("stem", ".wav");
+            f.deleteOnExit();
+            try (OutputStream file = new FileOutputStream(f)) {
+                byte[] buf = new byte[65536];
+                for (long left = Long.parseLong(headers.get("content-length")); left > 0; ) {
+                    int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+                    if (n < 0) throw new EOFException();
+                    file.write(buf, 0, n);
+                    left -= n;
+                }
             }
+            synchronized (this) { store(q, f); }
             reply(out, "200 OK", new byte[0]);
         } else {
-            byte[] found;
-            synchronized (this) { found = u[0].equals("/tracks/" + trackId) ? track : null; }
-            if (found != null) reply(out, "200 OK", found);
-            else reply(out, "404 Not Found", new byte[0]);
+            File f;
+            synchronized (this) { f = files.get(u[0].startsWith("/tracks/") ? u[0].substring(8) : ""); }
+            if (f == null) { reply(out, "404 Not Found", new byte[0]); return; }
+            head(out, "200 OK", f.length());
+            try (InputStream data = new FileInputStream(f)) {
+                byte[] buf = new byte[65536];
+                for (int n; (n = data.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+            out.flush();
         }
     }
 
-    private static void reply(OutputStream out, String status, byte[] body) throws IOException {
+    /** Simpan satu stem; setelah semua stem masuk, lagu diumumkan ke semua perangkat. */
+    private void store(Map<String, String> q, File f) {
+        String set = q.get("set");
+        if (!set.equals(pendingId)) {
+            pendingId = set;
+            pendingCount = Integer.parseInt(q.get("count"));
+            pendingStems = new String[pendingCount];
+            pendingGot = 0;
+            pendingDuration = 0;
+            pendingName = q.get("name");
+        }
+        int i = Integer.parseInt(q.get("i"));
+        files.put(set + "/" + i, f);
+        pendingStems[i] = q.get("stem");
+        pendingDuration = Math.max(pendingDuration, Double.parseDouble(q.get("duration")));
+        if (++pendingGot < pendingCount) return;
+        for (Iterator<Map.Entry<String, File>> it = files.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, File> e = it.next();
+            if (!e.getKey().startsWith(set + "/")) { e.getValue().delete(); it.remove(); }
+        }
+        trackId = set;
+        trackName = pendingName;
+        stems = pendingStems;
+        duration = pendingDuration;
+        playing = false;
+        position = 0;
+        broadcast();
+    }
+
+    private static void head(OutputStream out, String status, long length) throws IOException {
         out.write(("HTTP/1.1 " + status + "\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST\r\n"
             + "Access-Control-Allow-Headers: *\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Type: audio/wav\r\n"
-            + "Content-Length: " + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            + "Content-Length: " + length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static void reply(OutputStream out, String status, byte[] body) throws IOException {
+        head(out, status, body.length);
         out.write(body);
         out.flush();
     }
@@ -219,7 +259,8 @@ public class BandServer {
         try {
             JSONObject state = new JSONObject().put("playing", playing).put("targetServerTime", target)
                 .put("position", position).put("bpm", bpm).put("track", trackId == null ? JSONObject.NULL
-                    : new JSONObject().put("id", trackId).put("name", trackName).put("duration", duration));
+                    : new JSONObject().put("id", trackId).put("name", trackName).put("duration", duration)
+                    .put("stems", new JSONArray(Arrays.asList(stems))));
             JSONArray peers = new JSONArray();
             for (Conn c : conns) if (c.peer != null) peers.put(c.peer);
             for (Conn c : conns)
