@@ -9,13 +9,27 @@ jobs:
         with: { node-version: 24 }
       - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: 21 }
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('package.json', 'capacitor.config.json') }}
+          restore-keys: gradle-
       - run: npm install
       - run: npm run build
       - run: npx cap add android
       - run: node scripts/android-permissions.mjs
       - run: npx cap sync android
-      - run: chmod +x gradlew && ./gradlew assembleDebug
+      - name: Build APK (ulangi bila server Maven sedang menolak)
         working-directory: android
+        run: |
+          chmod +x gradlew
+          for i in 1 2 3; do
+            ./gradlew assembleDebug -I ../scripts/mirror.init.gradle && exit 0
+            echo "Percobaan $i gagal, mengulang..."; sleep 30
+          done
+          exit 1
       - uses: actions/upload-artifact@v7
         with:
           name: band-sync-apk

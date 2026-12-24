@@ -1,0 +1,15 @@
+// Alihkan Maven Central ke mirror Google agar build tidak kena rate limit (HTTP 429) di runner GitHub.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def redirect = { repos ->
+    repos.all { repo ->
+        if (repo instanceof MavenArtifactRepository && repo.url.toString().contains('repo.maven.apache.org')) repo.url = mirror
+    }
+}
+beforeSettings { settings ->
+    redirect(settings.pluginManagement.repositories)
+    redirect(settings.dependencyResolutionManagement.repositories)
+}
+allprojects {
+    redirect(buildscript.repositories)
+    redirect(repositories)
+}
