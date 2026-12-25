@@ -58,19 +58,25 @@ function hpssChunk(chs: Float32Array[], sr: number) {
       for (let d = -r; d <= r; d++) { const g = f + d; if (g >= 0 && g < BINS) w[n++] = mag[t * BINS + g] }
       perc[t * BINS + f] = med(n)
     }
-  const lo = 150 / (sr / N), hi = 250 / (sr / N)
+  const lo = 200 / (sr / N), hi = 400 / (sr / N)
   const bass = Float32Array.from({ length: BINS }, (_, f) => Math.min(1, Math.max(0, (hi - f) / (hi - lo))))
-  const out = [0, 1, 2].map(() => chs.map(() => new Float32Array(P)))
-  const mh = new Float32Array(BINS)
+  const S = chs.length === 2 ? 4 : 3 // stereo: Drum, Bass, Vokal, Instrumen. Mono: Drum, Bass, Melodi
+  const out = Array.from({ length: S }, () => chs.map(() => new Float32Array(P)))
+  const mh = new Float32Array(BINS), cen = new Float32Array(BINS)
   for (let t = 0; t < T; t++) {
     for (let f = 0; f < BINS; f++) {
       const h2 = harm[t * BINS + f] ** 2, p2 = perc[t * BINS + f] ** 2
       mh[f] = h2 / (h2 + p2 + 1e-12)
+      if (S === 4) { // seberapa "di tengah" suara ini: kesamaan level dan fase kiri-kanan
+        const k = t * BINS + f, l2 = re[0][k] ** 2 + im[0][k] ** 2, r2 = re[1][k] ** 2 + im[1][k] ** 2, ab = Math.sqrt(l2 * r2)
+        cen[f] = (((2 * ab) / (l2 + r2 + 1e-12)) * Math.max(0, (re[0][k] * re[1][k] + im[0][k] * im[1][k]) / (ab + 1e-12))) ** 2
+      }
     }
     for (let c = 0; c < chs.length; c++)
-      for (let s = 0; s < 3; s++) {
+      for (let s = 0; s < S; s++) {
         for (let f = 0; f < BINS; f++) {
-          const g = s === 0 ? 1 - mh[f] : s === 1 ? mh[f] * bass[f] : mh[f] * (1 - bass[f])
+          const rest = mh[f] * (1 - bass[f])
+          const g = s === 0 ? 1 - mh[f] : s === 1 ? mh[f] * bass[f] : s === 2 ? (S === 4 ? rest * cen[f] : rest) : rest * (1 - cen[f])
           fr[f] = re[c][t * BINS + f] * g; fi[f] = im[c][t * BINS + f] * g
         }
         for (let f = BINS; f < N; f++) { fr[f] = fr[N - f]; fi[f] = -fi[N - f] }
@@ -85,11 +91,12 @@ function hpssChunk(chs: Float32Array[], sr: number) {
 /** Dikerjakan per 8 detik (dengan margin) agar memori kecil; UI diberi napas di antara potongan. */
 export async function hpssSplit(chs: Float32Array[], sr: number, progress: (p: number) => void) {
   const L = chs[0].length, CH = 8 * sr, M = Math.round(0.5 * sr)
-  const out = [0, 1, 2].map(() => chs.map(() => new Float32Array(L)))
+  const S = chs.length === 2 ? 4 : 3
+  const out = Array.from({ length: S }, () => chs.map(() => new Float32Array(L)))
   for (let a = 0; a < L; a += CH) {
     const b = Math.min(L, a + CH), s0 = Math.max(0, a - M), s1 = Math.min(L, b + M)
     const parts = hpssChunk(chs.map((c) => c.subarray(s0, s1)), sr)
-    for (let s = 0; s < 3; s++)
+    for (let s = 0; s < S; s++)
       for (let c = 0; c < chs.length; c++) out[s][c].set(parts[s][c].subarray(a - s0, a - s0 + (b - a)), a)
     progress(b / L)
     await new Promise((res) => setTimeout(res))

@@ -3,7 +3,8 @@ import { detectBpm, hpssSplit } from './analysis'
 const decode = async (f: File, ctx: AudioContext) => ctx.decodeAudioData(await f.arrayBuffer())
 
 export type Stem = { name: string; blob: Blob; duration: number }
-const base = (f: File) => f.name.replace(/\.[^.]+$/, '')
+const LABEL: Record<string, string> = { drums: 'Drum', bass: 'Bass', vocals: 'Vokal', guitar: 'Gitar', piano: 'Keyboard', other: 'Lainnya' }
+const base = (f: File) => { const n = f.name.replace(/\.[^.]+$/, ''); return LABEL[n.toLowerCase()] ?? n }
 const channels = (buf: AudioBuffer) => Array.from({ length: Math.min(2, buf.numberOfChannels) }, (_, i) => buf.getChannelData(i))
 
 function firstLoud(buf: AudioBuffer, threshold: number) {
@@ -17,6 +18,13 @@ function mono(buf: AudioBuffer) {
   const ch = channels(buf), m = new Float32Array(buf.length)
   for (const c of ch) for (let i = 0; i < m.length; i++) m[i] += c[i] / ch.length
   return m
+}
+
+/** Stereo palsu (kiri = kanan): pemisahan vokal berdasarkan posisi tidak bermakna. */
+const nearMono = (ch: Float32Array[]) => {
+  let m = 0, s = 0
+  for (let i = 0; i < ch[0].length; i++) { const a = ch[0][i] + ch[1][i], b = ch[0][i] - ch[1][i]; m += a * a; s += b * b }
+  return s < 0.01 * m
 }
 
 function encode(ch: Float32Array[], sr: number) {
@@ -51,10 +59,11 @@ export async function prepareSong(files: File[], ctx: AudioContext, progress: (t
     progress(`Mengonversi ${k + 1}/${files.length}…`)
     const buf = await decode(f, ctx)
     if (start >= buf.length) throw new Error(`${f.name} hanya berisi keheningan`)
-    const ch = channels(buf).map((c) => c.subarray(start))
+    let ch = channels(buf).map((c) => c.subarray(start))
     if (split && files.length === 1) {
+      if (ch.length === 2 && nearMono(ch)) ch = [ch[0].map((v, i) => (v + ch[1][i]) / 2)]
       const parts = await hpssSplit(ch, buf.sampleRate, (p) => progress(`Memisahkan audio… ${Math.round(p * 100)}%`))
-      ;['Drum', 'Bass', 'Melodi'].forEach((name, i) => stems.push({ name, ...encode(parts[i], buf.sampleRate) }))
+      ;(parts.length === 4 ? ['Drum', 'Bass', 'Vokal (kasar)', 'Instrumen'] : ['Drum', 'Bass', 'Melodi']).forEach((name, i) => stems.push({ name, ...encode(parts[i], buf.sampleRate) }))
     } else stems.push({ name: base(f), ...encode(ch, buf.sampleRate) })
   }
   const name = split && files.length === 1 ? base(files[0]) : stems.map((s) => s.name).join(' + ')
