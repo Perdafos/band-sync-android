@@ -1,0 +1,15 @@
+[Unit]
+Description=Band Sync
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/band-sync
+Environment=PORT=3000
+Environment=HOST=127.0.0.1
+Environment=BAND_KEY=GANTI_DENGAN_KODE_RAHASIA
+ExecStart=/usr/bin/npm start
+Restart=always
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target

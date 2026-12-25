@@ -8,7 +8,9 @@ import { existsSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 
-const PORT = 3000
+const PORT = Number(process.env.PORT) || 3000
+const HOST = process.env.HOST ?? '0.0.0.0'
+const KEY = process.env.BAND_KEY ?? '' // jika diisi, semua perangkat harus memakai kode yang sama
 const now = () => performance.now() // jam master (monotonic)
 type Peer = { id: string; name: string; host: boolean; ready: string | null; rtt: number | null }
 const peers = new Map<WebSocket, Peer>()
@@ -26,7 +28,7 @@ const MAX = 6
 let wss: WebSocketServer
 let host: { id: string; name: string; until: number } | null = null
 let calBusyUntil = 0
-const lobby = () => JSON.stringify({ type: 'LOBBY', host: host?.name ?? null, hostId: host?.id, count: peers.size, max: MAX, song: state.track?.name ?? null, playing: state.playing })
+const lobby = () => JSON.stringify({ type: 'LOBBY', host: host?.name ?? null, hostId: host?.id, count: peers.size, max: MAX, song: state.track?.name ?? null, playing: state.playing, locked: !!KEY })
 function broadcast() {
   const list = [...peers.values()]
   for (const ws of wss.clients) {
@@ -42,6 +44,7 @@ app.use('*', cors({ origin: 'http://localhost' })) // origin APK
 let pending = { id: '', count: 0, names: [] as string[], got: 0, duration: 0, name: '' }
 app.post('/upload', async (c) => {
   const q = c.req.query()
+  if ((KEY && q.key !== KEY) || !host || host.id !== q.cid) return c.text('ditolak', 403) // hanya Host yang sedang terhubung
   const data = await c.req.arrayBuffer()
   if (pending.id !== q.set) pending = { id: q.set, count: Number(q.count), names: [], got: 0, duration: 0, name: q.name ?? '' }
   tracks.set(`${q.set}/${q.i}`, data)
@@ -55,6 +58,7 @@ app.post('/upload', async (c) => {
   return c.json({ ok: true })
 })
 app.get('/tracks/:set/:i', (c) => {
+  if (KEY && c.req.query('key') !== KEY) return c.text('ditolak', 403)
   const data = tracks.get(`${c.req.param('set')}/${c.req.param('i')}`)
   return data ? c.body(data, 200, { 'Content-Type': 'audio/wav' }) : c.notFound()
 })
@@ -62,7 +66,7 @@ app.use('/*', serveStatic({ root: './dist' }))
 
 const tls = existsSync('certs/key.pem') && existsSync('certs/cert.pem')
 const server = serve({
-  fetch: app.fetch, port: PORT, hostname: '0.0.0.0',
+  fetch: app.fetch, port: PORT, hostname: HOST,
   ...(tls ? { createServer, serverOptions: { key: readFileSync('certs/key.pem'), cert: readFileSync('certs/cert.pem') } } : {}),
 })
 
@@ -80,6 +84,7 @@ wss.on('connection', (ws) => {
     if (m.type === 'PING') return ws.send(JSON.stringify({ type: 'PONG', t0: m.t0, t1, t2: now() }))
     if (m.type === 'HELLO') {
       const id = String(m.id), name = String(m.name).slice(0, 24)
+      if (KEY && m.key !== KEY) return ws.send(JSON.stringify({ type: 'DENIED' }))
       for (const [old, p] of peers) if (p.id === id) { peers.delete(old); old.terminate() }
       const isHost = !!m.host && (!host || host.id === id)
       if (!isHost && [...peers.values()].filter((p) => !p.host).length >= MAX - 1)

@@ -6,13 +6,13 @@ import { Saved, saveSong, listSongs, deleteSong } from './library'
 import { setMediaSession } from './background'
 import { clientId } from './Lobby'
 import AutoSync from './AutoSync'
-import { api, wsUrl } from './server'
+import { api, wsUrl, secret } from './server'
 
 export const btn = 'rounded-md border-2 border-slate-600 px-4 py-3 font-bold active:bg-slate-700 disabled:opacity-30'
 export const on = 'bg-amber-400 !border-amber-400 text-black'
 const clock = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`
 
-export function Session({ player, name, host, onFull }: { player: Player; name: string; host: boolean; onFull: () => void }) {
+export function Session({ player, name, host, onFull }: { player: Player; name: string; host: boolean; onFull: (why?: string) => void }) {
   const ws = useRef<WebSocket | null>(null)
   const [room, setRoom] = useState<any>(null)
   const [sync, setSync] = useState<Sync | null>(null)
@@ -54,7 +54,7 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
       const sock = new WebSocket(wsUrl())
       ws.current = sock
       sock.onopen = () => {
-        send({ type: 'HELLO', id: clientId, name, host })
+        send({ type: 'HELLO', id: clientId, name, host, key: secret() })
         cs = startClockSync(send, (v) => { offset.current = v.offset; setSync(v); if (Math.abs(v.offset - scheduled.current) > 30) setKick((k) => k + 1) })
         setConn((c) => c + 1)
       }
@@ -62,6 +62,7 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
         const m = JSON.parse(e.data)
         if (m.type === 'PONG') cs?.pong(m)
         if (m.type === 'FULL') onFull()
+        if (m.type === 'DENIED') onFull('Kode akses salah.')
         if (m.type.startsWith('CAL')) cal.current(m)
         if (m.type === 'STATE') setRoom(m)
       }
@@ -94,7 +95,7 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
     let stale = false
     if (loadedSet.current !== track.id) { player.clear(); loadedSet.current = track.id }
     setReady(null); setNote('Memuat…')
-    player.sync((i) => api(`/tracks/${track.id}/${i}`), wanted)
+    player.sync((i) => api(`/tracks/${track.id}/${i}?key=${encodeURIComponent(secret())}`), wanted)
       .then(() => { if (!stale) { setReady(track.id); setNote('') } })
       .catch((e) => !stale && setNote(`${e.message}. Muat ulang halaman.`))
     return () => { stale = true }
@@ -138,7 +139,7 @@ export function Session({ player, name, host, onFull }: { player: Player; name: 
     const set = Math.random().toString(36).slice(2)
     for (const [i, st] of list.entries()) {
       setNote(`Mengunggah ${st.name}…`)
-      const q = Object.entries({ set, i, count: list.length, name, stem: st.name, duration: st.duration })
+      const q = Object.entries({ set, i, count: list.length, name, stem: st.name, duration: st.duration, cid: clientId, key: secret() })
         .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&')
       const res = await fetch(api(`/upload?${q}`), { method: 'POST', body: st.blob })
       if (!res.ok) throw new Error('Unggah gagal')
