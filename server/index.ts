@@ -21,6 +21,8 @@ const now = () => performance.now()
 type Peer = { id: string; name: string; host: boolean; ready: string | null; rtt: number | null }
 const peers = new Map<WebSocket, Peer>()
 const tracks = new Map<string, ArrayBuffer>()
+const memoryRooms = new Map<string, { id: string; name: string; created_at: string }>()
+
 const state = {
   track: null as null | { id: string; name: string; duration: number; stems: string[] },
   playing: false,
@@ -141,6 +143,69 @@ app.get('/songs', async (c) => {
   const { data, error } = await supabase.from('songs').select('*').order('created_at', { ascending: false })
   if (error) return c.json({ error: error.message }, 500)
   return c.json(data)
+})
+
+// CRUD Room tersimpan (Supabase + fallback in-memory)
+app.get('/rooms', async (c) => {
+  if (supabase) {
+    const { data, error } = await supabase
+      .from('rooms')
+      .select('*')
+      .order('created_at', { ascending: false })
+    if (error) return c.json({ error: error.message }, 500)
+    return c.json(data)
+  }
+  return c.json([...memoryRooms.values()])
+})
+
+app.post('/rooms', async (c) => {
+  const { name } = await c.req.json<{ name: string }>()
+  const cleanName = String(name ?? '').trim().slice(0, 40)
+  if (!cleanName) return c.json({ error: 'Nama room wajib diisi' }, 400)
+  const room = {
+    id: Math.random().toString(36).slice(2, 10),
+    name: cleanName,
+    created_at: new Date().toISOString(),
+  }
+  if (supabase) {
+    const { data, error } = await supabase.from('rooms').insert(room).select().single()
+    if (error) return c.json({ error: error.message }, 500)
+    return c.json(data)
+  }
+  memoryRooms.set(room.id, room)
+  return c.json(room)
+})
+
+app.put('/rooms/:id', async (c) => {
+  const id = c.req.param('id')
+  const { name } = await c.req.json<{ name: string }>()
+  const cleanName = String(name ?? '').trim().slice(0, 40)
+  if (!cleanName) return c.json({ error: 'Nama room wajib diisi' }, 400)
+  if (supabase) {
+    const { data, error } = await supabase
+      .from('rooms')
+      .update({ name: cleanName })
+      .eq('id', id)
+      .select()
+      .single()
+    if (error) return c.json({ error: error.message }, 500)
+    return c.json(data)
+  }
+  const existing = memoryRooms.get(id)
+  if (!existing) return c.notFound()
+  existing.name = cleanName
+  return c.json(existing)
+})
+
+app.delete('/rooms/:id', async (c) => {
+  const id = c.req.param('id')
+  if (supabase) {
+    const { error } = await supabase.from('rooms').delete().eq('id', id)
+    if (error) return c.json({ error: error.message }, 500)
+    return c.json({ ok: true })
+  }
+  memoryRooms.delete(id)
+  return c.json({ ok: true })
 })
 
 app.use('/*', serveStatic({ root: './dist' }))
