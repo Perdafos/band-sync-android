@@ -2,6 +2,14 @@
   "appId": "id.bandsync.app",
   "appName": "Band Sync",
   "webDir": "dist",
-  "server": { "androidScheme": "http", "cleartext": true },
-  "plugins": { "MediaSession": { "foregroundService": "always" } }
+  "server": {
+    "url": "https://band.perdafos.my.id",
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "plugins": {
+    "MediaSession": {
+      "foregroundService": "always"
+    }
+  }
 }
