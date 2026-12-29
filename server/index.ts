@@ -40,7 +40,7 @@ function broadcast() {
 const halt = (at: number) => { state.playing = false; state.position = at }
 
 const app = new Hono()
-app.use('*', cors({ origin: 'http://localhost' })) // origin APK
+app.use('*', cors({ origin: '*' })) // izinkan Web & APK Android
 let pending = { id: '', count: 0, names: [] as string[], got: 0, duration: 0, name: '' }
 app.post('/upload', async (c) => {
   const q = c.req.query()

@@ -12,7 +12,7 @@ export default function Lobby() {
   const [wantHost, setWantHost] = useState(false)
   const [info, setInfo] = useState<any>(null)
   const [msg, setMsg] = useState('')
-  const [serverUrl, setServerUrl] = useState(localStorage.getItem('serverUrl') ?? '')
+  const [serverUrl, setServerUrl] = useState(localStorage.getItem('serverUrl') || 'https://band.perdafos.my.id')
   const [draft, setDraft] = useState(serverUrl)
   const [found, setFound] = useState('')
   const [key, setKey] = useState(localStorage.getItem('bandKey') ?? '')
