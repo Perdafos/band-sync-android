@@ -126,7 +126,6 @@ app.get('/tracks/:set/:i', async (c) => {
   const key = `${set}/${i}`
   let data = tracks.get(key)
 
-  // Fallback: jika tidak ada di RAM, ambil dari Supabase Storage
   if (!data && supabase) {
     const { data: blob, error } = await supabase.storage.from('stems').download(`${set}/${i}.wav`)
     if (!error && blob) {
